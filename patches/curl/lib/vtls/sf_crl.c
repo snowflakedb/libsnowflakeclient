@@ -6,6 +6,7 @@
 #include "sf_crl.h"
 
 #include <stdbool.h>
+#include <openssl/rand.h>
 #include <openssl/x509v3.h>
 #include <sys/stat.h>
 #include <stdlib.h>
@@ -587,10 +588,83 @@ static void save_crl_in_memory(const struct store_ctx_entry *data, const char *u
   ucrl_register(uri, *pcrl, download_time);
 }
 
+/* Prefix of a CRL file still being written; never a cached CRL file name. */
+#define SF_CRL_TMP_FILE_PREFIX "sf_crl_tmp_"
+/* A temporary file older than this (seconds) was left by a writer that died. */
+#define SF_CRL_TMP_FILE_MAX_AGE 3600
+
+/* The name is random, not per process: processes in different pid namespaces
+ * can share the cache directory. */
+static int get_tmp_file_path(const char *file_path, char *tmp_path)
+{
+  const char *name = file_path + strlen(file_path);
+  unsigned int rnd[2];
+  int len;
+
+  while (name > file_path && name[-1] != '/' && name[-1] != '\\')
+    name--;
+  if (RAND_bytes((unsigned char *)rnd, sizeof(rnd)) != 1)
+    return 0;
+  len = snprintf(tmp_path, PATH_MAX, "%.*s" SF_CRL_TMP_FILE_PREFIX "%08x%08x",
+                 (int)(name - file_path), file_path, rnd[0], rnd[1]);
+  return len > 0 && len < PATH_MAX;
+}
+
+static int replace_file(const char *from, const char *to)
+{
+#ifdef _WIN32
+  return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+  return rename(from, to) == 0;
+#endif
+}
+
+/* Returns 1 if the CRL was saved, 0 if the file was opened but not written,
+ * and -1 if it could not be opened. */
+static int write_crl_file(const struct store_ctx_entry *data, const char *path,
+                          const char *mode, X509_CRL *crl)
+{
+  BIO *fp = BIO_new_file(path, mode);
+  int saved;
+
+  if (!fp) {
+    infof(data->data, "Cannot open CRL file to save (errno %d): %s", errno, path);
+    return -1;
+  }
+  saved = PEM_write_bio_X509_CRL(fp, crl) && BIO_flush(fp) > 0;
+  BIO_free(fp);
+  return saved;
+}
+
+/* The cache directory is shared with other processes, so the CRL is written to
+ * a new temporary file and renamed over the cached one, and readers and the
+ * cleanup of this version never see a partially written file. The temporary
+ * file is created exclusively, with the mode a cached file always had. If it
+ * cannot be written, the cached file is kept. */
+static int save_crl_file(const struct store_ctx_entry *data,
+                         const char *file_path, X509_CRL *crl)
+{
+  char tmp_path[PATH_MAX];
+  int written;
+
+  if (!get_tmp_file_path(file_path, tmp_path))
+    return 0;
+  written = write_crl_file(data, tmp_path, "wx", crl);
+  if (written > 0 && replace_file(tmp_path, file_path))
+    return 1;
+  if (written >= 0)
+    remove(tmp_path);
+#ifdef _WIN32
+  /* Replacing fails while another process has the cached file open. */
+  if (written > 0)
+    return write_crl_file(data, file_path, "w", crl) > 0;
+#endif
+  return 0;
+}
+
 static void save_crl_to_disk(const struct store_ctx_entry *data, const char *uri,
                              X509_CRL **pcrl)
 {
-  BIO *fp;
   char file_path[PATH_MAX] = {0};
 
   if (!data->crl_disk_caching) {
@@ -603,15 +677,8 @@ static void save_crl_to_disk(const struct store_ctx_entry *data, const char *uri
   if (*pcrl != NULL && data->crl_disk_caching) {
     get_file_path_by_uri(data, uri, file_path);
     if (*file_path) {
-      fp = BIO_new_file(file_path, "w");
-      if (fp) {
-        if (!PEM_write_bio_X509_CRL(fp, *pcrl))
-          infof(data->data, "Cannot save CRL content to file: %s", file_path);
-        BIO_free(fp);
-      }
-      else {
-        infof(data->data, "Cannot open CRL file to save (errno %d): %s", errno, file_path);
-      }
+      if (!save_crl_file(data, file_path, *pcrl))
+        infof(data->data, "Cannot save CRL content to file: %s", file_path);
     }
     else {
       infof(data->data, "Cannot resolve path for CRL cache");
@@ -956,6 +1023,19 @@ static int should_remove_cached_crl_file(const char *file_path, time_t threshold
   return cmp <= 0;
 }
 
+static int is_crl_tmp_filename(const char *name)
+{
+  return strncmp(name, SF_CRL_TMP_FILE_PREFIX, strlen(SF_CRL_TMP_FILE_PREFIX)) == 0;
+}
+
+static int is_stale_crl_tmp_file(const char *file_path, time_t now)
+{
+  struct sf_stat file_stats;
+
+  return sf_stat(file_path, &file_stats) == 0 &&
+         file_stats.st_mtime < now - SF_CRL_TMP_FILE_MAX_AGE;
+}
+
 struct crl_cleanup_settings {
   long validity;
   long removal_delay;
@@ -1022,13 +1102,16 @@ static void cleanup_disk_cache(long removal_delay, const char *cache_dir)
 
       if (find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
         continue;
-      if (!is_cached_crl_filename(find_data.cFileName))
+      if (!is_cached_crl_filename(find_data.cFileName) &&
+          !is_crl_tmp_filename(find_data.cFileName))
         continue;
 
       strncpy(file_path, cache_dir, PATH_MAX - 1);
       file_path[PATH_MAX - 1] = 0;
       strncat(file_path, find_data.cFileName, PATH_MAX);
-      if (should_remove_cached_crl_file(file_path, threshold))
+      if (is_crl_tmp_filename(find_data.cFileName)
+            ? is_stale_crl_tmp_file(file_path, now)
+            : should_remove_cached_crl_file(file_path, threshold))
         DeleteFile(file_path);
     } while (FindNextFile(handle, &find_data));
 
@@ -1047,13 +1130,15 @@ static void cleanup_disk_cache(long removal_delay, const char *cache_dir)
 
       if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
         continue;
-      if (!is_cached_crl_filename(entry->d_name))
+      if (!is_cached_crl_filename(entry->d_name) && !is_crl_tmp_filename(entry->d_name))
         continue;
 
       strncpy(file_path, cache_dir, PATH_MAX - 1);
       file_path[PATH_MAX - 1] = 0;
       strncat(file_path, entry->d_name, PATH_MAX);
-      if (should_remove_cached_crl_file(file_path, threshold))
+      if (is_crl_tmp_filename(entry->d_name)
+            ? is_stale_crl_tmp_file(file_path, now)
+            : should_remove_cached_crl_file(file_path, threshold))
         unlink(file_path);
     }
 

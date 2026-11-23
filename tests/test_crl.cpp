@@ -12,9 +12,11 @@
 #if defined(_WIN32)
 #include <io.h>
 #include <direct.h>
+#include <sys/utime.h>
 #else
 #include <dirent.h>
 #include <unistd.h>
+#include <utime.h>
 #endif
 
 #include "client_int.h"
@@ -49,7 +51,7 @@ static std::string get_cache_dir() {
   return tmp_cache_dir;
 }
 
-static bool dir_has_files(const std::string& path) {
+static bool dir_has_files(const std::string& path, const std::string& prefix = "") {
 #if defined(_WIN32)
     std::string search_path = path + "\\*";
     intptr_t handle;
@@ -60,7 +62,8 @@ static bool dir_has_files(const std::string& path) {
         return false;
     }
     do {
-        if (strcmp(fileinfo.name, ".") != 0 && strcmp(fileinfo.name, "..") != 0) {
+        if (strcmp(fileinfo.name, ".") != 0 && strcmp(fileinfo.name, "..") != 0 &&
+            strncmp(fileinfo.name, prefix.c_str(), prefix.size()) == 0) {
             _findclose(handle);
             return true;
         }
@@ -72,7 +75,8 @@ static bool dir_has_files(const std::string& path) {
     if (!dir) return false;
     dirent *entry;
     while ((entry = readdir(dir)) != nullptr) {
-        if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0) {
+        if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0 &&
+            strncmp(entry->d_name, prefix.c_str(), prefix.size()) == 0) {
             closedir(dir);
             return true;
         }
@@ -323,6 +327,8 @@ void test_crl_cache(void **unused) {
   curl_easy_cleanup(ch);
   // Check if any CRL has been downloaded
   assert_true(dir_has_files(cache_dir));
+  // Each CRL is written to a temporary file and renamed into place.
+  assert_true(!dir_has_files(cache_dir, "sf_crl_tmp_"));
 }
 
 static bool file_exists(const std::string& path) {
@@ -500,6 +506,53 @@ void test_crl_cache_cleanup_keeps_unparseable_next_update(void **unused) {
   assert_true(file_exists(path));
 }
 
+static void write_partial_tmp_file(const std::string& path, time_t mtime) {
+  {
+    std::ofstream out(path.c_str());
+    out << "-----BEGIN X509 CRL-----\n";
+  }
+#if defined(_WIN32)
+  struct _utimbuf times = {mtime, mtime};
+  assert_int_equal(_utime(path.c_str(), &times), 0);
+#else
+  struct utimbuf times = {mtime, mtime};
+  assert_int_equal(utime(path.c_str(), &times), 0);
+#endif
+}
+
+// Another process may still be writing it.
+void test_crl_cache_cleanup_keeps_recent_tmp_file(void **unused) {
+  SF_UNUSED(unused);
+
+  const std::string cache_dir = get_cache_dir();
+  const std::string path = join_path(cache_dir, "sf_crl_tmp_1_http___example.com_crl");
+  write_partial_tmp_file(path, time(NULL));
+
+  {
+    EnvOverride cache_dir_env("SF_CRL_RESPONSE_CACHE_DIR", cache_dir);
+    EnvOverride delay_env("SF_CRL_ON_DISK_CACHE_REMOVAL_DELAY", "0");
+    cleanupCertCRLCache();
+  }
+
+  assert_true(file_exists(path));
+}
+
+// Left by a writer that died before renaming it into place.
+void test_crl_cache_cleanup_removes_stale_tmp_file(void **unused) {
+  SF_UNUSED(unused);
+
+  const std::string cache_dir = get_cache_dir();
+  const std::string path = join_path(cache_dir, "sf_crl_tmp_1_http___example.com_crl");
+  write_partial_tmp_file(path, time(NULL) - 7200);
+
+  {
+    EnvOverride cache_dir_env("SF_CRL_RESPONSE_CACHE_DIR", cache_dir);
+    cleanupCertCRLCache();
+  }
+
+  assert_true(!file_exists(path));
+}
+
 void test_no_crl_cache_if_disabled(void **unused) {
   SF_UNUSED(unused);
 
@@ -560,7 +613,9 @@ int main() {
       cmocka_unit_test(test_crl_cache_cleanup_keeps_fresh),
       cmocka_unit_test(test_crl_cache_cleanup_removes_corrupt),
       cmocka_unit_test(test_crl_cache_cleanup_keeps_unrelated_file),
-      cmocka_unit_test(test_crl_cache_cleanup_keeps_unparseable_next_update)
+      cmocka_unit_test(test_crl_cache_cleanup_keeps_unparseable_next_update),
+      cmocka_unit_test(test_crl_cache_cleanup_keeps_recent_tmp_file),
+      cmocka_unit_test(test_crl_cache_cleanup_removes_stale_tmp_file)
     };
     int ret = cmocka_run_group_tests(tests, nullptr, nullptr);
     snowflake_global_term();
