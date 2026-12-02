@@ -93,6 +93,7 @@ goto :EOF
         cmd /c copy %curdir%\dep-cache\%zip_file_name% %curdir%\artifacts\
         if !ERRORLEVEL! NEQ 0 (
             call %build_script% :build %platform% %build_type% %vs_version% %dynamic_runtime%
+            if !ERRORLEVEL! NEQ 0 goto :error
             echo === copying %curdir%\artifacts\%zip_file_name% ===
             if not exist "%curdir%\dep-cache" md "%curdir%\dep-cache"
             cmd /c copy "artifacts\%zip_file_name%" "%curdir%\dep-cache\"

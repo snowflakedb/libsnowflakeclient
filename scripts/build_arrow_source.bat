@@ -71,7 +71,9 @@ set "arrow_msvc_debug=-DCMAKE_POLICY_DEFAULT_CMP0141=OLD" & rem # pragma: allowl
 if defined PDO_VENDOR_BUILD (
     set "arrow_c_flags=/guard:cf /ZH:SHA_256 /Qspectre /sdl"
     set "arrow_cxx_flags=/std:c++17 /guard:cf /ZH:SHA_256 /Qspectre /sdl"
-    set "arrow_msvc_debug=-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Empty" & rem # pragma: allowlist secret
+    rem CMake only accepts Embedded/ProgramDatabase/EditAndContinue or an empty value here; "Empty" is rejected
+    rem when CMP0141 is NEW (Arrow 22 requires CMake 3.25+). An empty value means: add no debug info flag.
+    set "arrow_msvc_debug=-DCMAKE_POLICY_DEFAULT_CMP0141=NEW -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=" & rem # pragma: allowlist secret
 )
 
 cmake ..\ ^
