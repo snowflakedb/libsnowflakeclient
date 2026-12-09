@@ -76,6 +76,10 @@ if defined PDO_VENDOR_BUILD (
     set "arrow_msvc_debug=-DCMAKE_POLICY_DEFAULT_CMP0141=NEW -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=" & rem # pragma: allowlist secret
 )
 
+:: Arrow configures its bundled dependencies (e.g. xsimd) as ExternalProjects,
+:: which do not see -D options from this command line. Set the CMake 4.x policy
+:: floor through the environment instead so every nested configure inherits it.
+set CMAKE_POLICY_VERSION_MINIMUM=3.5
 cmake ..\ ^
 -G "%cmake_generator%" -A "%cmake_architecture%" ^
 -DCMAKE_BUILD_TYPE=%build_type% ^
